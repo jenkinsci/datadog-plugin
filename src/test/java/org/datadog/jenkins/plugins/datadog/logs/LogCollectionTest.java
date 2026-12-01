@@ -4,6 +4,7 @@ import hudson.ExtensionList;
 import hudson.model.Computer;
 import hudson.model.FreeStyleProject;
 import hudson.model.labels.LabelAtom;
+import hudson.slaves.DumbSlave;
 import hudson.tasks.BatchFile;
 import hudson.tasks.Shell;
 
@@ -16,6 +17,7 @@ import org.datadog.jenkins.plugins.datadog.clients.ClientHolder;
 import org.datadog.jenkins.plugins.datadog.clients.DatadogClientStub;
 import org.jenkinsci.plugins.workflow.cps.CpsFlowDefinition;
 import org.jenkinsci.plugins.workflow.job.WorkflowJob;
+import org.jenkinsci.plugins.workflow.steps.durable_task.DurableTaskStep;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.BeforeClass;
@@ -28,6 +30,7 @@ public class LogCollectionTest {
     @ClassRule
     public static JenkinsRule j = new JenkinsRule();
     private static DatadogClientStub stubClient = new DatadogClientStub();
+    private static DumbSlave worker;
 
     @BeforeClass
     public static void staticSetup() throws Exception {
@@ -35,12 +38,14 @@ public class LogCollectionTest {
         DatadogGlobalConfiguration cfg = DatadogUtilities.getDatadogGlobalDescriptor();
         ExtensionList.clearLegacyInstances();
         cfg.setCollectBuildLogs(true);
-        j.createOnlineSlave(new LabelAtom("test"));
+        worker = j.createOnlineSlave(new LabelAtom("test"));
     }
 
     @Before
     public void setup() {
+        stubClient.getLogLines().clear();
         DatadogGlobalConfiguration cfg = DatadogUtilities.getDatadogGlobalDescriptor();
+        cfg.setCollectBuildLogs(true);
         cfg.setEnableCiVisibility(false);
     }
 
@@ -132,20 +137,81 @@ public class LogCollectionTest {
         assertLogs("foo", true);
     }
 
-    private void assertLogs(final String expectedMessage, final boolean checkTraces) {
+    @Test
+    public void testPipelineDurableTaskOnWorkerNodeWithUseWatching() throws Exception {
+        DatadogGlobalConfiguration cfg = DatadogUtilities.getDatadogGlobalDescriptor();
+        cfg.setEnableCiVisibility(true);
+
+        boolean previousUseWatching = DurableTaskStep.USE_WATCHING;
+        DurableTaskStep.USE_WATCHING = true;
+        try {
+            Computer workerComputer = worker.toComputer();
+            Assert.assertNotNull("Expected worker computer to be online", workerComputer);
+            String step = Boolean.TRUE.equals(workerComputer.isUnix())
+                    ? "sh 'echo durable-task-watching-stdout; echo durable-task-watching-stderr >&2'"
+                    : "bat 'echo durable-task-watching-stdout & echo durable-task-watching-stderr 1>&2'";
+
+            WorkflowJob p = j.jenkins.createProject(WorkflowJob.class, "pipelineDurableTaskWatching");
+            p.setDefinition(new CpsFlowDefinition("node('test') {\n  echo 'controller-echo-marker'\n  " + step + "\n}\n", true));
+            j.assertBuildStatusSuccess(p.scheduleBuild2(0));
+
+            assertLogs("controller-echo-marker", true);
+            assertLogs("durable-task-watching-stdout", true);
+            assertLogs("durable-task-watching-stderr", true);
+        } finally {
+            DurableTaskStep.USE_WATCHING = previousUseWatching;
+        }
+    }
+
+    @Test
+    public void testPipelineDatadogStepDurableTaskOnWorkerNodeWithUseWatching() throws Exception {
+        DatadogGlobalConfiguration cfg = DatadogUtilities.getDatadogGlobalDescriptor();
+        cfg.setCollectBuildLogs(false);
+        cfg.setEnableCiVisibility(true);
+
+        boolean previousUseWatching = DurableTaskStep.USE_WATCHING;
+        DurableTaskStep.USE_WATCHING = true;
+        try {
+            Computer workerComputer = worker.toComputer();
+            Assert.assertNotNull("Expected worker computer to be online", workerComputer);
+            String step = Boolean.TRUE.equals(workerComputer.isUnix())
+                    ? "sh 'echo datadog-step-watching-stdout'"
+                    : "bat 'echo datadog-step-watching-stdout'";
+
+            WorkflowJob p = j.jenkins.createProject(WorkflowJob.class, "pipelineDatadogStepWatching");
+            p.setDefinition(new CpsFlowDefinition("datadog(collectLogs: true) {\n  node('test') {\n    " + step + "\n  }\n}\n", true));
+            j.assertBuildStatusSuccess(p.scheduleBuild2(0));
+
+            assertLogs("datadog-step-watching-stdout", true);
+        } finally {
+            DurableTaskStep.USE_WATCHING = previousUseWatching;
+        }
+    }
+
+    private void assertLogs(final String expectedMessage, final boolean checkTraces) throws InterruptedException {
+        long deadline = System.currentTimeMillis() + 10_000L;
+        while (System.currentTimeMillis() < deadline) {
+            if (containsLog(expectedMessage, checkTraces)) {
+                return;
+            }
+            Thread.sleep(100L);
+        }
+        Assert.fail("loglines does not contain '" + expectedMessage + "' message. Got: " + stubClient.getLogLines());
+    }
+
+    private boolean containsLog(final String expectedMessage, final boolean checkTraces) {
         boolean hasExpectedMessage = false;
         List<JSONObject> logLines = stubClient.getLogLines();
-        for(final JSONObject logLine : logLines) {
-            if(checkTraces) {
+        for (final JSONObject logLine : logLines) {
+            if (checkTraces) {
                 Assert.assertNotNull(logLine.get("dd.trace_id"));
                 Assert.assertNotNull(logLine.get("dd.span_id"));
             }
-
-            if(!hasExpectedMessage) {
+            if (!hasExpectedMessage) {
                 hasExpectedMessage = expectedMessage.equals(logLine.get("message"));
             }
         }
-        Assert.assertTrue("loglines does not contain '"+expectedMessage+"' message.", hasExpectedMessage);
+        return hasExpectedMessage;
     }
 
 }
