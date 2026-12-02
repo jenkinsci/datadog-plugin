@@ -1,5 +1,14 @@
 Changes
 =======
+## 10.1.1 / 2026-12-02
+### Details
+https://github.com/jenkinsci/datadog-plugin/compare/datadog-10.1.0...datadog-10.1.1
+
+> [!NOTE]
+> Build log collection now also forwards output that pipeline steps write on an agent, such as the ` > git ...` lines printed during checkout. These lines were always in the Jenkins console but were not sent to Datadog, so log volume per build may grow after upgrading.
+
+* [Fixed] Fix build log collection dropping output written on agents, including `sh`/`bat` output when `DurableTaskStep.USE_WATCHING=true`. See [#548](https://github.com/jenkinsci/datadog-plugin/pull/548).
+
 ## 10.1.0 / 2026-11-17
 ### Details
 https://github.com/jenkinsci/datadog-plugin/compare/datadog-10.0.0...datadog-10.1.0
