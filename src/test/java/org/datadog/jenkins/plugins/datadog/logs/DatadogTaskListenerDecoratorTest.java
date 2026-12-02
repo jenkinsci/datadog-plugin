@@ -117,10 +117,9 @@ public class DatadogTaskListenerDecoratorTest {
     }
 
     @Test
-    public void testDelayedSendBatchesSingleByteWritesAndFlushesOnTimer() throws Exception {
+    public void testDelayedSendBatchesSingleByteWrites() throws Exception {
         ByteArrayOutputStream received = new ByteArrayOutputStream();
         AtomicInteger writeCalls = new AtomicInteger();
-        CountDownLatch timerFlushed = new CountDownLatch(1);
         OutputStream countingSink = new OutputStream() {
             @Override
             public void write(int b) {
@@ -132,22 +131,51 @@ public class DatadogTaskListenerDecoratorTest {
             public void write(byte[] b, int off, int len) {
                 writeCalls.incrementAndGet();
                 received.write(b, off, len);
-                if (received.size() == 100) {
-                    timerFlushed.countDown();
-                }
+            }
+        };
+
+        try (DatadogTaskListenerDecorator.DelayedSendOutputStream out =
+                new DatadogTaskListenerDecorator.DelayedSendOutputStream(countingSink, 32, 60_000)) {
+            for (int i = 0; i < 100; i++) {
+                out.write('a');
+            }
+            // 100 bytes with 32-byte buffer: 3 full-buffer sends (96 bytes), 4 bytes still buffered
+            assertEquals(3, writeCalls.get());
+            assertEquals(96, received.size());
+            out.flush();
+            assertEquals(4, writeCalls.get());
+            assertEquals(100, received.size());
+        }
+    }
+
+    @Test
+    public void testDelayedSendFlushesOnTimer() throws Exception {
+        ByteArrayOutputStream received = new ByteArrayOutputStream();
+        AtomicInteger writeCalls = new AtomicInteger();
+        CountDownLatch sent = new CountDownLatch(1);
+        OutputStream countingSink = new OutputStream() {
+            @Override
+            public void write(int b) {
+                writeCalls.incrementAndGet();
+                received.write(b);
+                sent.countDown();
+            }
+
+            @Override
+            public void write(byte[] b, int off, int len) {
+                writeCalls.incrementAndGet();
+                received.write(b, off, len);
+                sent.countDown();
             }
         };
 
         try (DatadogTaskListenerDecorator.DelayedSendOutputStream out =
                 new DatadogTaskListenerDecorator.DelayedSendOutputStream(countingSink, 32, 50)) {
-            for (int i = 0; i < 100; i++) {
-                out.write('a');
-            }
-            // 100 bytes with 32-byte buffer: 3 full-buffer sends (96 bytes), 4 bytes waiting on timer
-            assertEquals(3, writeCalls.get());
-            assertTrue("Expected timer to flush remaining bytes", timerFlushed.await(5, TimeUnit.SECONDS));
-            assertEquals(4, writeCalls.get());
-            assertEquals(100, received.size());
+            // 4 bytes never fill the 32-byte buffer, so only the timer can send them
+            out.write("abcd".getBytes(StandardCharsets.UTF_8));
+            assertTrue("Expected timer to flush buffered bytes", sent.await(5, TimeUnit.SECONDS));
+            assertEquals(1, writeCalls.get());
+            assertEquals("abcd", received.toString(StandardCharsets.UTF_8));
         }
     }
 
