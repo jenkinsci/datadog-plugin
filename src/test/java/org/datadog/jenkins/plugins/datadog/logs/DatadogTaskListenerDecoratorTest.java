@@ -24,7 +24,9 @@ THE SOFTWARE.
 */
 package org.datadog.jenkins.plugins.datadog.logs;
 
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -32,9 +34,16 @@ import static org.mockito.Mockito.when;
 import hudson.EnvVars;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
+import java.io.OutputStream;
 import java.nio.charset.Charset;
+import java.nio.charset.StandardCharsets;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.datadog.jenkins.plugins.datadog.DatadogGlobalConfiguration;
 import org.datadog.jenkins.plugins.datadog.DatadogUtilities;
 import org.jenkinsci.plugins.workflow.flow.FlowExecutionOwner;
@@ -105,6 +114,134 @@ public class DatadogTaskListenerDecoratorTest {
         TaskListenerDecorator taskListenerDecorator = factory.of(executionOwner);
 
         assertNull(taskListenerDecorator);
+    }
+
+    @Test
+    public void testDelayedSendBatchesSingleByteWrites() throws Exception {
+        ByteArrayOutputStream received = new ByteArrayOutputStream();
+        AtomicInteger writeCalls = new AtomicInteger();
+        OutputStream countingSink = new OutputStream() {
+            @Override
+            public void write(int b) {
+                writeCalls.incrementAndGet();
+                received.write(b);
+            }
+
+            @Override
+            public void write(byte[] b, int off, int len) {
+                writeCalls.incrementAndGet();
+                received.write(b, off, len);
+            }
+        };
+
+        try (DatadogTaskListenerDecorator.DelayedSendOutputStream out =
+                new DatadogTaskListenerDecorator.DelayedSendOutputStream(countingSink, 32, 60_000)) {
+            for (int i = 0; i < 100; i++) {
+                out.write('a');
+            }
+            // 100 bytes with 32-byte buffer: 3 full-buffer sends (96 bytes), 4 bytes still buffered
+            assertEquals(3, writeCalls.get());
+            assertEquals(96, received.size());
+            out.flush();
+            assertEquals(4, writeCalls.get());
+            assertEquals(100, received.size());
+        }
+    }
+
+    @Test
+    public void testDelayedSendFlushesOnTimer() throws Exception {
+        ByteArrayOutputStream received = new ByteArrayOutputStream();
+        AtomicInteger writeCalls = new AtomicInteger();
+        CountDownLatch sent = new CountDownLatch(1);
+        OutputStream countingSink = new OutputStream() {
+            @Override
+            public void write(int b) {
+                writeCalls.incrementAndGet();
+                received.write(b);
+                sent.countDown();
+            }
+
+            @Override
+            public void write(byte[] b, int off, int len) {
+                writeCalls.incrementAndGet();
+                received.write(b, off, len);
+                sent.countDown();
+            }
+        };
+
+        try (DatadogTaskListenerDecorator.DelayedSendOutputStream out =
+                new DatadogTaskListenerDecorator.DelayedSendOutputStream(countingSink, 32, 50)) {
+            // 4 bytes never fill the 32-byte buffer, so only the timer can send them
+            out.write("abcd".getBytes(StandardCharsets.UTF_8));
+            assertTrue("Expected timer to flush buffered bytes", sent.await(5, TimeUnit.SECONDS));
+            assertEquals(1, writeCalls.get());
+            assertEquals("abcd", received.toString(StandardCharsets.UTF_8));
+        }
+    }
+
+    @Test
+    public void testDelayedSendStopsSendingAfterIoException() throws Exception {
+        AtomicInteger writeCalls = new AtomicInteger();
+        OutputStream failingSink = new OutputStream() {
+            @Override
+            public void write(int b) throws IOException {
+                writeCalls.incrementAndGet();
+                throw new IOException("broken channel");
+            }
+
+            @Override
+            public void write(byte[] b, int off, int len) throws IOException {
+                writeCalls.incrementAndGet();
+                throw new IOException("broken channel");
+            }
+        };
+
+        try (DatadogTaskListenerDecorator.DelayedSendOutputStream out =
+                new DatadogTaskListenerDecorator.DelayedSendOutputStream(failingSink, 4, 60_000)) {
+            out.write("1234".getBytes(StandardCharsets.UTF_8));
+            try {
+                out.flush();
+            } catch (IOException expected) {
+                // expected once
+            }
+            assertEquals(1, writeCalls.get());
+            // Subsequent writes and flushes are no-ops once failed
+            out.write("567890".getBytes(StandardCharsets.UTF_8));
+            out.flush();
+            assertEquals(1, writeCalls.get());
+        }
+    }
+
+    @Test
+    public void testControllerSinkClosesAndDropsDelegateOnCloseAll() throws Exception {
+        ByteArrayOutputStream delegateData = new ByteArrayOutputStream();
+        AtomicBoolean closed = new AtomicBoolean();
+        OutputStream delegate = new OutputStream() {
+            @Override
+            public void write(int b) {
+                delegateData.write(b);
+            }
+
+            @Override
+            public void write(byte[] b, int off, int len) {
+                delegateData.write(b, off, len);
+            }
+
+            @Override
+            public void close() {
+                closed.set(true);
+            }
+        };
+
+        String runId = "test-job#42";
+        DatadogTaskListenerDecorator.ControllerSink sink = DatadogTaskListenerDecorator.ControllerSink.open(runId, delegate);
+        sink.write("before-close".getBytes(StandardCharsets.UTF_8));
+        DatadogTaskListenerDecorator.ControllerSink.closeAll(runId);
+
+        assertTrue(closed.get());
+        // Writes after closeAll are ignored because delegate was dropped
+        sink.write("after-close".getBytes(StandardCharsets.UTF_8));
+        assertEquals("before-close", delegateData.toString(StandardCharsets.UTF_8));
     }
 
     private static void givenJobIsExcludedFromTracking(String jobName) {
