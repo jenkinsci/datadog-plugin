@@ -52,6 +52,8 @@ To configure your Datadog Plugin, navigate to the `Manage Jenkins -> Configure S
 8. (optional) Select "Enable CI Visibility", optionally configuring your CI Instance name.
 9. Save your configuration.
 
+**Note**: In this mode the plugin stores and uses its own copy of the API key. It is independent of the key configured in a Datadog Agent running on the same host, so updating the Agent's `datadog.yaml` does not change the key used by the plugin. When you rotate an API key, also update it wherever the plugin gets it from (this page, the selected credential, your Groovy script, or the `DATADOG_JENKINS_PLUGIN_TARGET_API_KEY` environment variable) and confirm it with the `Test Key` button before revoking the old key. If the plugin keeps using a revoked key, its requests fail with `API key might be invalid, please check your config` in the Jenkins system log.
+
 ##### Datadog Agent forwarding
 
 1. Select the radio button next to **Use the Datadog Agent to report to Datadog**.
